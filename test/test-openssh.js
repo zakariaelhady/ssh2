@@ -2,6 +2,9 @@
 
 const assert = require('assert');
 const { inspect } = require('util');
+const { spawn } = require('child_process');
+const net = require('net');
+const fs = require('fs');
 
 const {
   fixture,
@@ -16,12 +19,37 @@ const clientCfg = { username: 'foo', password: 'bar' };
 const serverCfg = { hostKeys: [ fixture('ssh_host_rsa_key') ] };
 
 {
+
+  const agentSockPath =
+      process.platform === 'win32'
+          ? `\\\\.\\pipe\\nodejs-ssh2-test-${process.pid}`
+          : `${os.tmpdir()}${
+              path.sep
+          }nodejs-ssh2-test-${process.pid}.sock`;
+
+  if (fs.existsSync(agentSockPath)) {
+    fs.unlinkSync(agentSockPath);
+  }
+
+  const agent = net.createServer((agentSocket) => {
+    assert(!agentSocket.readable, 'Agent socket not readable');
+  }).listen(agentSockPath, () => {
+    const cleanup = () => {
+      server.close(() => {
+        if (fs.existsSync(agentSockPath)) {
+          fs.unlinkSync(agentSockPath);
+        }
+      });
+    };
+    process.on('exit', cleanup);
+  });
+
   const { client, server } = setup_(
     'Exec with OpenSSH agent forwarding',
     {
       client: {
         ...clientCfg,
-        agent: '/path/to/agent',
+        agent: agentSockPath,
       },
       server: serverCfg,
 
@@ -45,8 +73,18 @@ const serverCfg = { hostKeys: [ fixture('ssh_host_rsa_key') ] };
           const stream = accept();
           stream.exit(100);
           stream.end();
-          conn.end();
+
+          conn.openssh_authAgent(function(err, stream) {
+            assert(!err, `Unexpected openssh_authAgent error: ${err}`);
+            assert(stream.type === 'auth-agent@openssh.com',
+                `Unexpected openssh_authAgent channel type : ${stream.type}`);
+
+            conn.end();
+            agent.kill();
+          });
+
         }));
+
       }));
     }));
   }));
